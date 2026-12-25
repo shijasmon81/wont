@@ -30,7 +30,7 @@ export function claudeHookConfig() {
         SessionStart: [entry('session-start')],
         UserPromptSubmit: [entry('prompt')],
         PreToolUse: [entry('pre-tool', 'Read')],
-        PostToolUse: [entry('post-tool', 'Read|Bash')],
+        PostToolUse: [entry('post-tool', 'Read|Bash|mcp__.*')],
         Stop: [entry('stop')],
     };
 }

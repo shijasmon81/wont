@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.0-beta.2
+
+The token saver now does more while a session is running, not only when one restarts.
+
+- **Claude offers the handoff**: the context warning now reaches the agent as well as you, so once a piece of work is finished (merged, deployed, done) it suggests `/clear` and a fresh session that carries the handoff note. It never interrupts work in progress.
+- **MCP results are trimmed**: large text results from MCP tools are cut to their start and end like shell output, with the full result saved to a file. Results with images or other non-text content are left whole.
+- **Overlapping reads are caught**: a read is skipped when an earlier read of the unchanged file already covered those lines, not only when it asked for exactly the same range.
+- **Clearer savings report**: `/wont:tokens` lists outputs Claude Code already saved to a file itself, so it is clear why wont did not trim them. They are not counted as wont's savings.
+
 ## 1.0.0-beta.1
 
 First public beta. wont is a plugin for Claude Code that keeps long sessions cheap and makes your agent follow how you work.

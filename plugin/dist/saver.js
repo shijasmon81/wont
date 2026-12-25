@@ -10,6 +10,26 @@ const kTokens = (chars) => `~${Math.max(1, Math.round(tokens(chars) / 1000))}k t
 function rangeKey(input) {
     return `${input.offset ?? 0}:${input.limit ?? 0}`;
 }
+/**
+ * True when an earlier read (range key `had`) already returned every line of `want`.
+ * Keys are `offset:limit`; offset 0 and 1 both mean the first line, limit 0 means "to the end".
+ * Only full containment counts: a range that reaches past the earlier one has new lines to show.
+ */
+export function covers(had, want) {
+    if (had === want || had === '0:0')
+        return true;
+    const [ho, hl] = had.split(':').map(Number);
+    const [wo, wl] = want.split(':').map(Number);
+    const hStart = Math.max(ho, 1);
+    const wStart = Math.max(wo, 1);
+    if (wStart < hStart)
+        return false;
+    if (hl === 0)
+        return true; // earlier read ran to the end of the file
+    if (wl === 0)
+        return false; // wants to the end, earlier read stopped short
+    return wStart + wl <= hStart + hl;
+}
 function logEvent(db, input, kind, detail, savedChars) {
     db.prepare(`INSERT INTO saver_events (ts, session_id, project, kind, detail, saved_chars) VALUES (?, ?, ?, ?, ?, ?)`).run(new Date().toISOString(), input.session_id ?? null, input.cwd ?? null, kind, detail, Math.max(0, Math.round(savedChars)));
 }
@@ -37,10 +57,11 @@ export function preToolUse(db, cfg, input) {
         return null;
     // 1. Duplicate read of an unchanged file.
     if (cfg.duplicateReads !== 'off' && st.size >= cfg.dupMinChars && input.session_id) {
-        const prev = db
-            .prepare(`SELECT ts FROM reads WHERE session_id = ? AND file = ? AND mtime = ? AND size = ?
-           AND (range_key = ? OR range_key = '0:0') LIMIT 1`)
-            .get(input.session_id, file, st.mtimeMs, st.size, rangeKey(ti));
+        const earlier = db
+            .prepare(`SELECT range_key FROM reads WHERE session_id = ? AND file = ? AND mtime = ? AND size = ?`)
+            .all(input.session_id, file, st.mtimeMs, st.size);
+        const want = rangeKey(ti);
+        const prev = earlier.some((r) => covers(r.range_key, want));
         if (prev) {
             const msg = `wont token saver: ${file} has not changed since you read it earlier in this session, ` +
                 `so its content is already in your context. Use that instead of reading it again ` +
@@ -112,6 +133,9 @@ export function postToolUse(db, cfg, input) {
         }
         return null;
     }
+    if (typeof input.tool_name === 'string' && input.tool_name.startsWith('mcp__')) {
+        return cfg.trimOutputs ? trimMcp(db, cfg, input) : null;
+    }
     if (input.tool_name !== 'Bash' || !cfg.trimOutputs)
         return null;
     const r = input.tool_response;
@@ -136,8 +160,11 @@ export function postToolUse(db, cfg, input) {
                 timestamp: new Date().toISOString(), text: command, context: String(total),
             }]);
     }
-    if (persisted)
-        return null; // already handled by the agent: don't trim on top of it
+    if (persisted) {
+        // Already handled by the agent: don't trim on top of it, but record it so the report shows why nothing was trimmed.
+        logEvent(db, input, 'agent_saved_output', command.slice(0, 200), 0);
+        return null;
+    }
     // Keep the full output on disk so nothing is lost.
     const dir = join(wontHome(), 'outputs', (input.session_id ?? 'unknown').replace(/[^\w-]/g, '_'));
     const file = join(dir, `${(input.tool_use_id ?? String(Date.now())).replace(/[^\w-]/g, '_')}.txt`);
@@ -162,6 +189,49 @@ export function postToolUse(db, cfg, input) {
             hookEventName: 'PostToolUse',
             additionalContext: note,
             updatedToolOutput: { ...resp, stdout: newStdout, stderr: newStderr },
+        },
+    };
+}
+/** The text of an MCP result, or null when it holds anything but text (images, resources): those are left alone. */
+function mcpText(r) {
+    if (typeof r === 'string')
+        return r;
+    const blocks = Array.isArray(r) ? r : r && typeof r === 'object' && Array.isArray(r.content) ? r.content : null;
+    if (!blocks?.length)
+        return null;
+    const texts = [];
+    for (const b of blocks) {
+        if (!b || b.type !== 'text' || typeof b.text !== 'string')
+            return null;
+        texts.push(b.text);
+    }
+    return texts.join('\n');
+}
+/** MCP results are trimmed like shell output: full text saved to a file, start and end kept. */
+function trimMcp(db, cfg, input) {
+    const text = mcpText(input.tool_response);
+    if (text == null || text.length <= cfg.trimOutputChars)
+        return null;
+    const tool = input.tool_name;
+    const dir = join(wontHome(), 'outputs', (input.session_id ?? 'unknown').replace(/[^\w-]/g, '_'));
+    const file = join(dir, `${(input.tool_use_id ?? String(Date.now())).replace(/[^\w-]/g, '_')}.txt`);
+    try {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(file, `# ${tool}\n\n${text}\n`);
+    }
+    catch {
+        return null; // never trim what we could not save
+    }
+    const kept = trimText(text, cfg.trimKeepChars);
+    const note = `wont token saver: this ${tool} result was ${text.length.toLocaleString('en-US')} chars (${kTokens(text.length)}), ` +
+        `so only the start and end were kept. The full result is saved at ${file}. ` +
+        `Search it with grep or read parts of it if you need more.`;
+    logEvent(db, input, 'trimmed_mcp_output', tool, text.length - kept.length);
+    return {
+        hookSpecificOutput: {
+            hookEventName: 'PostToolUse',
+            additionalContext: note,
+            updatedToolOutput: [{ type: 'text', text: kept }],
         },
     };
 }

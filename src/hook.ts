@@ -97,6 +97,13 @@ export function promptHook(db: Db, stdin: string, cfg: Config = loadConfig()): s
         ? 'If you are switching tasks or the work is at a good checkpoint, run /clear: wont will carry a short handoff note into the fresh session.'
         : 'If you are switching tasks, consider /clear or /compact.';
       out.systemMessage = `wont: this session's context is ~${k}k tokens, and every turn re-sends all of it. ${tip}`;
+      // The systemMessage reaches only the developer; tell the agent too, so it can offer the restart itself.
+      const ask = s.handoff !== 'off'
+        ? 'When the current piece of work is finished (merged, deployed, or the task is done), suggest in one line that the developer run /clear: wont will carry a short handoff note into the fresh session.'
+        : 'When the current piece of work is finished, suggest in one line that the developer run /clear or /compact.';
+      const note = `wont token saver: this session's context is ~${k}k tokens, and every turn re-sends all of it. ${ask} Do not interrupt work in progress for this.`;
+      const prev = out.hookSpecificOutput?.additionalContext;
+      out.hookSpecificOutput = { hookEventName: 'UserPromptSubmit', additionalContext: prev ? `${prev}\n\n${note}` : note };
     }
   }
   return Object.keys(out).length ? json(out) : '';

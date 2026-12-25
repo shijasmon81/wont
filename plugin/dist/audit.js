@@ -125,6 +125,7 @@ const SAVER_LABELS = {
     duplicate_read: 'duplicate reads skipped',
     capped_read: 'large reads capped',
     trimmed_output: 'large outputs trimmed',
+    trimmed_mcp_output: 'large MCP results trimmed',
     handoff: 'sessions restarted with a handoff',
 };
 export function formatAudit(a, days, saverOn) {
@@ -151,10 +152,15 @@ export function formatAudit(a, days, saverOn) {
     if (!a.saver.length)
         out.push('  No savings recorded in this period yet.');
     for (const s of a.saver) {
+        if (s.kind === 'agent_saved_output') {
+            out.push(`  ${String(s.count).padStart(4)} ${'large outputs Claude Code saved itself'.padEnd(34)} (not trimmed by wont, not counted as savings)`);
+            continue;
+        }
         out.push(`  ${String(s.count).padStart(4)} ${(SAVER_LABELS[s.kind] ?? s.kind).padEnd(34)} ~${fmt(s.tokens)} kept out, ~${fmt(s.compounded)} with re-reads`);
     }
-    if (a.saver.length) {
-        const sum = a.saver.reduce((n, s) => n + s.compounded, 0);
+    const counted = a.saver.filter((s) => s.kind !== 'agent_saved_output');
+    if (counted.length) {
+        const sum = counted.reduce((n, s) => n + s.compounded, 0);
         out.push(`  Estimated total saved: ~${fmt(sum)} tokens`);
     }
     out.push('\nToken counts for sessions come from the agent\'s own usage data. Tool-output and savings figures are estimates (4 chars per token).');

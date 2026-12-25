@@ -153,7 +153,9 @@ test('context warnings fire once per threshold step', () => {
   writeFileSync(t, transcript('big', 3, 120_000));
   assert.equal(promptHook(db, input, cfg), '', 'below threshold');
   writeFileSync(t, transcript('big', 3, 160_000));
-  assert.match(parse(promptHook(db, input, cfg)).systemMessage, /~160k tokens.*\/clear/);
+  const first = parse(promptHook(db, input, cfg));
+  assert.match(first.systemMessage, /~160k tokens.*\/clear/);
+  assert.match(first.hookSpecificOutput.additionalContext, /~160k tokens.*suggest.*\/clear/, 'the agent is told too, so it can offer a handoff');
   assert.equal(promptHook(db, input, cfg), '', 'no repeat at the same size');
   writeFileSync(t, transcript('big', 3, 270_000));
   assert.match(parse(promptHook(db, input, cfg)).systemMessage, /~270k/);
@@ -249,6 +251,8 @@ test('output Claude Code already saved to a file is not trimmed again, but is st
   }), on());
   assert.equal(out, '');
   assert.ok(listRules(db).some((r) => r.text.includes('cargo build')));
+  const ev = db.prepare(`SELECT kind, saved_chars FROM saver_events`).all() as { kind: string; saved_chars: number }[];
+  assert.deepEqual(ev.map((e) => [e.kind, e.saved_chars]), [['agent_saved_output', 0]], 'recorded, but not counted as a saving');
 });
 
 test('config file stores only overrides, so new defaults reach existing users', async () => {
@@ -331,4 +335,46 @@ test('a session keeps the project it started in, wherever the shell moves later'
   const row = touchSession(db, { session_id: 'mv', cwd: '/work' }, 2000)!;
   assert.equal(row.project, '/work/app');
   assert.equal(row.context_tokens, 2000);
+});
+
+test('duplicate reads: a range inside an earlier read counts, one that reaches past it does not', async () => {
+  const { covers } = await import('../src/saver.ts');
+  assert.ok(covers('0:0', '120:40'), 'whole file covers any range');
+  assert.ok(covers('100:100', '120:40'), 'contained range');
+  assert.ok(covers('1:50', '0:50'), 'offset 0 and 1 are the same first line');
+  assert.ok(covers('100:0', '150:20'), 'earlier read ran to the end');
+  assert.ok(!covers('100:100', '180:40'), 'reaches past the earlier read');
+  assert.ok(!covers('100:100', '50:20'), 'starts before the earlier read');
+  assert.ok(!covers('100:100', '120:0'), 'wants to the end, earlier read stopped short');
+
+  const db = openDb(':memory:');
+  const f = bigFile('ranges.ts', 400);
+  const read = (offset: number, limit: number) => j({ session_id: 'r', tool_name: 'Read', tool_input: { file_path: f, offset, limit } });
+  postToolHook(db, read(100, 200), on());
+  assert.equal(parse(preToolHook(db, read(150, 50), on())).hookSpecificOutput.permissionDecision, 'deny');
+  assert.equal(preToolHook(db, read(250, 100), on()), '', 'new lines past 300, so the read goes ahead');
+});
+
+test('large MCP text results are trimmed and saved; small, non-text and disabled ones are left alone', () => {
+  const db = openDb(':memory:');
+  const big = 'm'.repeat(40_000);
+  const call = (tool_response: unknown, cfg = on()) =>
+    postToolHook(db, j({ session_id: 'mcp', tool_use_id: 'mcp1', tool_name: 'mcp__docs__read', tool_input: {}, tool_response }), cfg);
+
+  const out = parse(call([{ type: 'text', text: big }]));
+  const upd = out.hookSpecificOutput.updatedToolOutput;
+  assert.equal(upd.length, 1);
+  assert.equal(upd[0].type, 'text');
+  assert.ok(upd[0].text.length < 6_000);
+  const saved = out.hookSpecificOutput.additionalContext.match(/saved at (\S+)\. /)[1];
+  assert.ok(readFileSync(saved, 'utf8').includes(big), 'nothing is lost');
+  assert.ok(parse(call({ content: [{ type: 'text', text: big }] })), 'content wrapper form');
+  assert.ok(parse(call(big)), 'plain string form');
+
+  assert.equal(call([{ type: 'text', text: 'short' }]), '');
+  assert.equal(call([{ type: 'text', text: big }, { type: 'image', data: 'x' }]), '', 'mixed content is not touched');
+  const off = on(); off.saver.trimOutputs = false;
+  assert.equal(call(big, off), '');
+  const ev = db.prepare(`SELECT COUNT(*) AS n FROM saver_events WHERE kind = 'trimmed_mcp_output'`).get() as { n: number };
+  assert.equal(ev.n, 3);
 });
